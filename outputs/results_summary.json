@@ -1,0 +1,60 @@
+{
+  "last_data_week": "2026-11-23",
+  "forecast_start": "2026-11-30",
+  "forecast_end": "2027-02-28",
+  "n_series": 17,
+  "beat_pct_holdout": 100,
+  "beat_pct_validation": 100,
+  "overall_mape_holdout": 9.947465,
+  "overall_mape_validation": 8.750537,
+  "network_mape_holdout": 10.609011,
+  "network_mape_snaive": 16.653981,
+  "network_bias_holdout": -10.609011,
+  "cov80": 66.025641,
+  "cov95": 89.74359,
+  "mape_by_h": {
+    "1": 8.3,
+    "2": 7.97,
+    "3": 8.11,
+    "4": 8.51,
+    "5": 7.57,
+    "6": 8.6,
+    "7": 8.42,
+    "8": 11.02,
+    "9": 9.42,
+    "10": 10.56,
+    "11": 8.6,
+    "12": 11.24,
+    "13": 8.56
+  },
+  "mape_by_fold": {
+    "1": 9.27,
+    "2": 9.62,
+    "3": 8.76,
+    "4": 7.35,
+    "5": 9.95
+  },
+  "recon_method": "BottomUp",
+  "recon_before": 9.648111,
+  "recon_after": 9.382877,
+  "assume": {
+    "occupancy_target": 0.85,
+    "opd_patients_per_doctor_day": 30,
+    "clinic_days_per_week": 6,
+    "tests_per_tech_week": 250,
+    "calls_per_agent_day": 50
+  },
+  "chosen_counts": {
+    "Ensemble": 1,
+    "ML": 2,
+    "Prophet": 4,
+    "SARIMAX": 5
+  },
+  "holiday_network": {
+    "Diwali": -12,
+    "Ganeshotsav": -5.5,
+    "Holi": -9.7
+  },
+  "peak_iso_week": 40,
+  "trough_iso_week": 10
+}

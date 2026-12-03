@@ -1,0 +1,514 @@
+---
+title: "Hospital Demand Forecasting - Pune Community Clinics (R)"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.width = 11, fig.height = 5.5)
+```
+
+**Goal:** forecast the next 13 weeks of demand (OPD visits, lab visits, admissions) for 4 hospitals, evaluate the models honestly with rolling-origin backtesting, and turn the forecast into a plan for beds, staff and follow-up calls.
+
+**Map:** 0 Setup & cleaning - 1 Weekly series - 2 Exploration, trend & seasonality - 3 Models - 4 Rolling-origin backtest - 5 Best model per segment - 6 Final forecast + intervals - 7 Reconciliation (stretch) - 8 Planning table - 9 Scenario test (stretch) - 10 Where the forecast is least reliable - 11 Save results.
+
+*Run top to bottom (Knit, or `rmarkdown::render()`). Everything is written to `outputs/`, `charts/` and `reports/`.*
+
+```{r libs}
+suppressPackageStartupMessages({
+  library(data.table); library(ggplot2); library(forecast); library(prophet)
+  library(gbm); library(zoo); library(jsonlite); library(gridExtra); library(scales)
+})
+theme_set(theme_minimal(base_size = 11) + theme(panel.grid.minor = element_blank(), plot.title = element_text(face = "bold")))
+
+ROOT <- normalizePath(if (basename(getwd()) == "notebooks") ".." else ".")
+RAW <- file.path(ROOT, "data", "raw"); PROC <- file.path(ROOT, "data", "processed")
+OUT <- file.path(ROOT, "outputs"); CH <- file.path(ROOT, "charts"); REP <- file.path(ROOT, "reports")
+for (p in c(PROC, OUT, CH, REP)) dir.create(p, showWarnings = FALSE, recursive = TRUE)
+
+H <- 13; SEASON <- 52; N_FOLDS <- 5      # horizon (weeks), seasonal period, number of backtest origins
+set.seed(42)
+save_chart <- function(p, file, w = 13, h = 6) ggsave(file.path(CH, file), p, width = w, height = h, dpi = 110, bg = "white")
+```
+
+## 0. Clean the raw data
+`R/01_clean_data.R` does all the cleaning (duplicates, 1900/2099 dates, date-of-birth -> age, free-text diagnosis -> 8 groups, negative bills, missing discharge dates, gaps, outliers) and writes `data/processed/`. Read `cleaning_log.txt` to see what it changed.
+
+```{r clean}
+if (!file.exists(file.path(PROC, "weekly_series.csv"))) {
+  old <- setwd(ROOT); source(file.path("R", "01_clean_data.R")); setwd(old)
+}
+cat(readLines(file.path(PROC, "cleaning_log.txt")), sep = "\n")
+```
+
+## 1. Build the weekly series per segment
+Planning is done per **hospital x service** (12 segments), per hospital (4) and for the whole network (1) = **17 series**. They form a hierarchy that we reconcile later so the pieces add up to the total.
+
+```{r series}
+wk <- fread(file.path(PROC, "weekly_series.csv")); wk[, week := as.Date(week)]
+hospitals <- sort(unique(wk$hospital)); services <- c("OPD", "Lab", "Admission")
+idx <- sort(unique(wk$week)); n <- length(idx)
+vec <- function(d) d[order(week), visits]
+series <- list(NETWORK = wk[, .(visits = sum(visits)), by = week] |> vec())
+for (h in hospitals) series[[paste0(h, " | ALL")]] <- wk[hospital == h, .(visits = sum(visits)), by = week] |> vec()
+for (h in hospitals) for (s in services) series[[paste0(h, " | ", s)]] <- wk[hospital == h & service == s] |> vec()
+NAMES  <- names(series)                                    # order: total, hospitals, segments
+BOTTOM <- NAMES[!grepl("ALL$", NAMES) & NAMES != "NETWORK"]
+cat(length(NAMES), "series |", n, "weeks |", as.character(idx[1]), "->", as.character(idx[n]), "\n")
+data.frame(series = NAMES, avg_weekly_visits = round(sapply(series, mean)), row.names = NULL)
+```
+
+### Holiday calendar (Diwali, Holi, Ganeshotsav)
+The data is weekly, so a holiday matters if its window **touches** that week. We turn the holiday file into 0/1 flags per week. The same flags feed Prophet, the ARIMA model and the ML model.
+
+```{r holidays}
+hol <- fread(file.path(RAW, "holidays.csv")); hol[, ds := as.Date(ds)]
+HOL_NAMES <- sort(unique(hol$holiday))
+monday_of <- function(d) d - (as.integer(format(d, "%u")) - 1L)
+holiday_matrix <- function(index) {
+  M <- matrix(0, length(index), length(HOL_NAMES), dimnames = list(as.character(index), HOL_NAMES))
+  for (i in seq_len(nrow(hol))) {
+    days <- seq(hol$ds[i] + hol$lower_window[i], hol$ds[i] + hol$upper_window[i], by = 1)
+    wks <- as.character(unique(monday_of(days))); wks <- wks[wks %in% rownames(M)]
+    M[wks, hol$holiday[i]] <- 1
+  }
+  M
+}
+FUT_IDX <- idx[n] + 7 * (1:H); ALL_IDX <- c(idx, FUT_IDX); HOLM <- holiday_matrix(ALL_IDX)
+hm <- function(dates) HOLM[as.character(dates), , drop = FALSE]
+cat("Holiday weeks flagged:", paste(HOL_NAMES, colSums(HOLM), sep = "=", collapse = ", "),
+    "| holidays inside the forecast window:", sum(HOLM[as.character(FUT_IDX), ]), "\n")
+```
+
+## 2. Explore: trend, seasonality, holiday effects
+**What to look for:** (1) is demand growing? (2) is there a dengue-season surge every Aug-Oct? (3) do festivals move demand?
+
+```{r eda, fig.height=11}
+dxg <- fread(file.path(PROC, "weekly_diagnosis_groups.csv")); dxg[, week := as.Date(week)]
+svc <- wk[, .(visits = sum(visits)), by = .(week, service)]
+net <- data.table(week = idx, visits = series$NETWORK); net[, ma52 := rollapply(visits, 52, mean, fill = NA, align = "right")]
+p1 <- ggplot(svc, aes(week, visits, colour = service)) + geom_line() + geom_line(data = net, aes(y = ma52, colour = "Network total, 52-wk mean"), linetype = "dashed", colour = "black") +
+  labs(title = "Weekly volume by service (network): growth plus a recurring autumn surge", x = NULL, y = "visits / week", colour = NULL) + theme(legend.position = "top")
+dxs <- dxg[diagnosis_group %in% c("Dengue/Febrile", "Respiratory", "Gastro", "Chronic")]
+p2 <- ggplot(dxs, aes(week, visits, colour = diagnosis_group)) + geom_line() +
+  scale_colour_manual(values = c("Dengue/Febrile" = "firebrick", Respiratory = "#008080", Gastro = "orange", Chronic = "grey50")) +
+  labs(title = "Weekly visits by diagnosis group: the dengue/febrile cluster drives the surge", x = NULL, y = "visits / week", colour = NULL) + theme(legend.position = "top")
+hosp_tot <- wk[, .(visits = sum(visits)), by = .(week, hospital)]
+p3 <- ggplot(hosp_tot, aes(week, visits, colour = hospital)) + geom_line() + geom_vline(data = hol[ds <= idx[n]], aes(xintercept = ds), colour = "purple", linetype = "dotted", alpha = .5) +
+  labs(title = "Weekly volume by hospital (dotted = Diwali / Holi / Ganeshotsav)", x = NULL, y = "visits / week", colour = NULL) + theme(legend.position = "top")
+tr <- arrangeGrob(p1, p2, p3, ncol = 1); save_chart(tr, "trend_analysis.png", 13, 13); grid::grid.draw(tr)
+yr <- net[, .(visits = sum(visits)), by = .(year = as.integer(format(week, "%Y")))]; print(yr)
+```
+
+### STL decomposition and holiday effects
+STL splits the network series into **trend + seasonal + remainder**. The remainder in festival weeks, as a % of what trend + seasonality predicted, is our estimate of the **holiday effect**.
+
+```{r stl, fig.height=8}
+stl_fit <- stl(ts(series$NETWORK, frequency = SEASON), s.window = 7, robust = TRUE)
+dd <- data.table(week = idx, Observed = series$NETWORK, Trend = stl_fit$time.series[, "trend"], Seasonal = stl_fit$time.series[, "seasonal"], Remainder = stl_fit$time.series[, "remainder"])
+long <- melt(dd, id.vars = "week"); long[, variable := factor(variable, c("Observed", "Trend", "Seasonal", "Remainder"))]
+ps <- ggplot(long, aes(week, value)) + geom_line(colour = "steelblue") + facet_wrap(~variable, ncol = 1, scales = "free_y") +
+  geom_vline(data = data.table(variable = factor("Remainder", levels(long$variable)), ds = hol[ds <= idx[n], ds]), aes(xintercept = ds), colour = "purple", linetype = "dotted") +
+  labs(title = "STL decomposition, network weekly visits (purple = festivals)", x = NULL, y = NULL)
+save_chart(ps, "seasonal_decomposition.png", 13, 9); print(ps)
+
+hol_eff <- rbindlist(lapply(c("NETWORK", BOTTOM), function(nm) {
+  s <- stl(ts(series[[nm]], frequency = SEASON), s.window = 7, robust = TRUE)$time.series
+  eff <- s[, "remainder"] / (s[, "trend"] + s[, "seasonal"]) * 100
+  rbindlist(lapply(HOL_NAMES, function(h) { m <- HOLM[as.character(idx), h] == 1; data.table(segment = nm, holiday = h, avg_effect_pct = mean(eff[m]), weeks = sum(m)) }))
+}))
+fwrite(hol_eff, file.path(OUT, "holiday_effects.csv"))
+cat("Holiday effect on the network (% vs trend + season):\n"); print(hol_eff[segment == "NETWORK"][, avg_effect_pct := round(avg_effect_pct, 1)])
+woy <- as.integer(format(idx, "%V")); pk <- tapply(series$NETWORK, woy, mean)
+PEAK_WK <- as.integer(names(which.max(pk))); TROUGH_WK <- as.integer(names(which.min(pk)))
+cat("Seasonal peak ISO week:", PEAK_WK, "| trough ISO week:", TROUGH_WK, "\n")
+```
+
+## 3. The models
+| Model | Why it is here |
+|---|---|
+| **Seasonal naive** | Baseline: "next quarter = same weeks last year". Every other model must beat it. |
+| **ETS** (STL decomposition + damped-trend ETS on the log scale) | Exponential smoothing. R's `ets()` cannot handle a 52-week season directly, so `stlf()` removes the seasonality first. |
+| **SARIMAX** (ARIMA errors + Fourier seasonality + holiday dummies) | Practical "SARIMA" for weekly data. A 52-lag seasonal ARIMA is unstable with ~4 years of history, so seasonality is carried by Fourier terms. |
+| **Prophet** (multiplicative yearly seasonality + Diwali/Holi/Ganeshotsav) | Handles trend changes and holidays. |
+| **ML: gradient boosting with lag features** (`gbm`) | One global model on lags 1-52, seasonal-change features and holiday flags. It predicts the *ratio to the recent level* so it can follow growth. |
+| **Ensemble** | Average of the four above. |
+
+Every model returns a point forecast plus 80% and 95% intervals. Intervals are later **calibrated** on backtest errors.
+
+```{r models}
+Z80 <- 1.2816; Z95 <- 1.96
+fourier_terms <- function(dates, K = 3) {
+  t <- as.numeric(dates - as.Date("2023-01-02")) / 7; out <- list()
+  for (k in 1:K) { out[[paste0("s", k)]] <- sin(2 * pi * k * t / (365.25 / 7)); out[[paste0("c", k)]] <- cos(2 * pi * k * t / (365.25 / 7)) }
+  do.call(cbind, out)
+}
+pack <- function(point, lo80, hi80, lo95, hi95) list(point = as.numeric(point), lo80 = as.numeric(lo80), hi80 = as.numeric(hi80), lo95 = as.numeric(lo95), hi95 = as.numeric(hi95))
+
+f_snaive <- function(y, dates, fdates) {
+  m <- length(y); p <- y[(m - SEASON + 1):(m - SEASON + H)]; ly <- log(y); sg <- sd(ly[(SEASON + 1):m] - ly[1:(m - SEASON)])
+  pack(p, p * exp(-Z80 * sg), p * exp(Z80 * sg), p * exp(-Z95 * sg), p * exp(Z95 * sg))
+}
+f_ets <- function(y, dates, fdates) {
+  fc <- stlf(ts(log(y), frequency = SEASON), h = H, s.window = "periodic", robust = TRUE, method = "ets", etsmodel = "AAN", damped = TRUE, level = c(80, 95))
+  pack(exp(fc$mean), exp(fc$lower[, 1]), exp(fc$upper[, 1]), exp(fc$lower[, 2]), exp(fc$upper[, 2]))
+}
+f_sarimax <- function(y, dates, fdates) {
+  X <- cbind(fourier_terms(dates), hm(dates)); Xf <- cbind(fourier_terms(fdates), hm(fdates)); keep <- apply(X, 2, sd) > 0
+  fit <- Arima(log(y), order = c(1, 1, 1), xreg = X[, keep, drop = FALSE])
+  fc <- forecast(fit, h = H, xreg = Xf[, keep, drop = FALSE], level = c(80, 95))
+  pack(exp(fc$mean), exp(fc$lower[, 1]), exp(fc$upper[, 1]), exp(fc$lower[, 2]), exp(fc$upper[, 2]))
+}
+f_prophet <- function(y, dates, fdates) {
+  hmx <- hm(dates)
+  hdf <- rbindlist(lapply(colnames(hmx), function(h) { d <- dates[hmx[, h] == 1]; if (length(d)) data.frame(holiday = h, ds = d, lower_window = 0, upper_window = 0) }))
+  invisible(capture.output(m <- suppressMessages(prophet(df = data.frame(ds = dates, y = y), growth = "linear", yearly.seasonality = 6, weekly.seasonality = FALSE,
+    daily.seasonality = FALSE, seasonality.mode = "multiplicative", holidays = if (nrow(hdf)) as.data.frame(hdf) else NULL, interval.width = .95,
+    changepoint.prior.scale = .05, uncertainty.samples = 300, fit = TRUE))))
+  fut <- data.frame(ds = fdates); f95 <- predict(m, fut); m$interval.width <- .80; f80 <- predict(m, fut)
+  pack(f95$yhat, f80$yhat_lower, f80$yhat_upper, f95$yhat_lower, f95$yhat_upper)
+}
+LOCAL_MODELS <- list(ETS = f_ets, SARIMAX = f_sarimax, Prophet = f_prophet)
+
+# if a model crashes, fall back to seasonal naive but FLAG it so failures are never hidden
+safe <- function(fn, y, dates, fdates) {
+  out <- tryCatch({ o <- fn(y, dates, fdates); if (any(!is.finite(o$point)) || min(o$point) <= 0) stop("bad forecast"); o$fb <- 0; o },
+                  error = function(e) { o <- f_snaive(y, dates, fdates); o$fb <- 1; o$err <- conditionMessage(e); o })
+  out
+}
+run_local <- function(y, dates, fdates) {
+  res <- lapply(LOCAL_MODELS, safe, y = y, dates = dates, fdates = fdates)
+  sn <- f_snaive(y, dates, fdates); sn$fb <- 0; res$SeasonalNaive <- sn; res
+}
+cat("Models defined:", paste(c("SeasonalNaive", names(LOCAL_MODELS), "ML", "Ensemble"), collapse = ", "), "\n")
+```
+
+### Machine-learning model with lag features (global, recursive)
+For each week *t* we build features from the past only: lags (1, 2, 3, 4, 8, 12, 26, 52) relative to the last-4-week level, last year's seasonal change, sine/cosine of the time of year, holiday flags and segment identity. The target is `log(y_t) - log(level)`. For a 13-week forecast we predict week 1, feed it back as history, predict week 2, and so on.
+
+```{r ml}
+LAGS <- c(1, 2, 3, 4, 8, 12, 26, 52)
+SERV_CODE <- c(OPD = 0, Lab = 1, Admission = 2, ALL = 3); HOSP_CODE <- c(setNames(seq_along(hospitals) - 1, hospitals), NETWORK = 4)
+meta <- function(nm) if (nm == "NETWORK") c(4, 3) else { p <- trimws(strsplit(nm, "|", fixed = TRUE)[[1]]); c(HOSP_CODE[[p[1]]], SERV_CODE[[p[2]]]) }
+FEAT <- c(paste0("lag", LAGS), "seas52", "sin1", "cos1", "sin2", "cos2", HOL_NAMES, "hospital", "service")
+
+ml_row <- function(y, i, date, nm) {                      # i = position of the week being predicted (1-based)
+  b <- log(mean(y[(i - 4):(i - 1)]))
+  w <- as.integer(format(date, "%j")) / 365.25 * 2 * pi
+  f <- c(log(y[i - LAGS]) - b, log(y[i - 52]) - log(mean(y[(i - 56):(i - 53)])), sin(w), cos(w), sin(2 * w), cos(2 * w), hm(date)[1, ], meta(nm))
+  list(f = f, b = b)
+}
+f_ml_all <- function(train) {                             # train: list(name = list(y, dates))
+  X <- list(); Y <- c()
+  for (nm in names(train)) { y <- train[[nm]]$y; d <- train[[nm]]$dates
+    for (i in 57:length(y)) { r <- ml_row(y, i, d[i], nm); X[[length(X) + 1]] <- r$f; Y <- c(Y, log(y[i]) - r$b) } }
+  X <- do.call(rbind, X); colnames(X) <- FEAT; X <- as.data.frame(X)
+  mdl <- gbm.fit(X, Y, distribution = "gaussian", n.trees = 300, interaction.depth = 3, shrinkage = .05, n.minobsinnode = 10, bag.fraction = .8, verbose = FALSE)
+  resid <- sd(Y - predict(mdl, X, n.trees = 300)); out <- list()
+  for (nm in names(train)) {
+    hist <- train[[nm]]$y; d <- train[[nm]]$dates; fd <- d[length(d)] + 7 * (1:H); pts <- numeric(H)
+    for (h in 1:H) { r <- ml_row(hist, length(hist) + 1, fd[h], nm); nf <- as.data.frame(t(r$f)); colnames(nf) <- FEAT
+      pts[h] <- exp(r$b + predict(mdl, nf, n.trees = 300)); hist <- c(hist, pts[h]) }
+    sh <- resid * sqrt(1:H); out[[nm]] <- pack(pts, pts * exp(-Z80 * sh), pts * exp(Z80 * sh), pts * exp(-Z95 * sh), pts * exp(Z95 * sh))
+  }
+  out
+}
+```
+
+## 4. Rolling-origin backtest
+Instead of one train/test split we **move the forecast origin forward 5 times**, 13 weeks apart. At each origin the models see only the past and forecast the next 13 weeks, which we compare with what really happened. The last origin (the most recent 13 weeks, i.e. the Sep-Nov 2026 dengue surge) is the **untouched hold-out**: models are *chosen* on folds 1-4 and *judged* on fold 5.
+
+* **MAPE** = average |actual - forecast| / actual (lower is better).
+* **Bias** = average (forecast - actual) / actual. Positive = over-forecasting; negative = under-forecasting (dangerous for beds and staff).
+
+*This chunk takes a few minutes (Prophet is the slow part).*
+
+```{r backtest}
+ORIGINS <- n - H * (N_FOLDS - 1:N_FOLDS + 1)             # number of training weeks at each origin
+cat("Origins (last training week):", paste(as.character(idx[ORIGINS]), collapse = ", "), "| hold-out = fold", N_FOLDS, "\n")
+t0 <- Sys.time(); recs <- list()
+for (f in 1:N_FOLDS) {
+  o <- ORIGINS[f]; fd <- idx[(o + 1):(o + H)]
+  res <- lapply(NAMES, function(nm) run_local(series[[nm]][1:o], idx[1:o], fd)); names(res) <- NAMES
+  ml <- f_ml_all(lapply(series[NAMES], function(s) list(y = s[1:o], dates = idx[1:o])))
+  for (nm in NAMES) {
+    d <- res[[nm]]; ml[[nm]]$fb <- 0; d$ML <- ml[[nm]]
+    for (model in names(d)) { fc <- d[[model]]
+      recs[[length(recs) + 1]] <- data.table(fold = f, series = nm, model = model, h = 1:H, week = fd, actual = series[[nm]][(o + 1):(o + H)], fallback = fc$fb,
+                                             point = fc$point, lo80 = fc$lo80, hi80 = fc$hi80, lo95 = fc$lo95, hi95 = fc$hi95) }
+  }
+  cat(sprintf("fold %d/%d done (%.0fs)\n", f, N_FOLDS, as.numeric(Sys.time() - t0, units = "secs")))
+}
+bt <- rbindlist(recs)
+fb <- bt[h == 1, .(fallbacks = sum(fallback)), by = model][fallbacks > 0]
+cat("Model failures that fell back to seasonal naive (out of", N_FOLDS * length(NAMES), "fits per model):", if (nrow(fb)) paste(fb$model, fb$fallbacks, collapse = ", ") else "none", "\n")
+
+# ensemble = mean of the four candidate models (points and interval bounds)
+cands <- c("ETS", "SARIMAX", "Prophet", "ML"); BCOLS <- c("point", "lo80", "hi80", "lo95", "hi95")
+ens <- bt[model %in% cands, lapply(.SD, mean), by = .(fold, series, h, week, actual), .SDcols = BCOLS][, `:=`(model = "Ensemble", fallback = 0)]
+bt <- rbind(bt, ens, use.names = TRUE)
+```
+
+### Calibrating the prediction intervals
+Model-native intervals are usually too narrow. For each model we measure on folds 1-4 how far actuals fell outside the band and **stretch the band by one factor** so it really contains 80% / 95% of outcomes. Fold 5 then tells us honestly whether the calibrated bands work on unseen data.
+
+```{r calibrate}
+kfactor <- function(d, lo, hi, q) {
+  up <- d$actual >= d$point
+  r <- ifelse(up, (d$actual - d$point) / pmax(d[[hi]] - d$point, 1e-6), (d$point - d$actual) / pmax(d$point - d[[lo]], 1e-6))
+  as.numeric(quantile(r, q))
+}
+apply_k <- function(d, k80, k95) { d <- copy(d)
+  d[, `:=`(lo80 = pmax(point - k80 * (point - lo80), 0), hi80 = point + k80 * (hi80 - point), lo95 = pmax(point - k95 * (point - lo95), 0), hi95 = point + k95 * (hi95 - point))] }
+calib_table <- function(d) { d <- d[model != "SeasonalNaive"]; sapply(split(d, d$model), function(g) c(k80 = kfactor(g, "lo80", "hi80", .80), k95 = kfactor(g, "lo95", "hi95", .95))) }
+
+K_VAL <- calib_table(bt[fold <= N_FOLDS - 1])
+btc <- rbindlist(lapply(unique(bt$model), function(m) if (m %in% colnames(K_VAL)) apply_k(bt[model == m], K_VAL["k80", m], K_VAL["k95", m]) else bt[model == m]))
+cat("Interval stretch factors (80%, 95%):\n"); print(round(K_VAL, 2))
+```
+
+```{r metrics}
+met <- btc[, .(MAPE = mean(abs(point - actual) / actual) * 100, bias = mean((point - actual) / actual) * 100,
+               cov80 = mean(actual >= lo80 & actual <= hi80) * 100, cov95 = mean(actual >= lo95 & actual <= hi95) * 100), by = .(fold, series, model)]
+fwrite(met, file.path(OUT, "backtest_results.csv"))
+val  <- met[fold <= N_FOLDS - 1, .(MAPE = mean(MAPE), bias = mean(bias)), by = .(series, model)]   # validation = folds 1-4
+hold <- met[fold == N_FOLDS]
+cat("Average validation MAPE by model (12 segments):\n")
+print(val[series %in% BOTTOM, .(MAPE = round(mean(MAPE), 2)), by = model][order(MAPE)])
+```
+
+## 5. Choose the best model **per segment**
+Rule: for every series pick the non-baseline model with the lowest **validation MAPE (folds 1-4)**. Then look at the hold-out (fold 5), data that played no role in the choice, to see whether it beats seasonal naive.
+
+```{r select}
+comp <- rbindlist(lapply(NAMES, function(nm) {
+  v <- val[series == nm & model != "SeasonalNaive"][order(MAPE)]; best <- v$model[1]
+  data.table(series = nm, level = if (nm == "NETWORK") "network" else if (grepl("ALL$", nm)) "hospital" else "segment", chosen_model = best,
+             val_MAPE_chosen = v$MAPE[1], val_MAPE_snaive = val[series == nm & model == "SeasonalNaive", MAPE],
+             holdout_MAPE_chosen = hold[series == nm & model == best, MAPE], holdout_MAPE_snaive = hold[series == nm & model == "SeasonalNaive", MAPE],
+             holdout_bias_chosen = hold[series == nm & model == best, bias], holdout_cov80 = hold[series == nm & model == best, cov80],
+             holdout_cov95 = hold[series == nm & model == best, cov95], avg_weekly_visits = mean(series[[nm]]))
+}))
+comp[, beats_baseline_holdout := holdout_MAPE_chosen < holdout_MAPE_snaive]; comp[, beats_baseline_validation := val_MAPE_chosen < val_MAPE_snaive]
+CHOSEN <- setNames(comp$chosen_model, comp$series)
+seg <- comp[level == "segment"]
+beat_pct_hold <- mean(seg$beats_baseline_holdout) * 100; beat_pct_val <- mean(seg$beats_baseline_validation) * 100
+overall_hold <- mean(seg$holdout_MAPE_chosen); overall_val <- mean(seg$val_MAPE_chosen); netrow <- comp[series == "NETWORK"]
+cat(sprintf("Segments beating seasonal naive - hold-out: %.0f%% | validation folds: %.0f%%   (target >= 70%%)\n", beat_pct_hold, beat_pct_val))
+cat(sprintf("Mean MAPE across 12 segments  - hold-out: %.1f%% | validation: %.1f%%   (target < 15%%)\n", overall_hold, overall_val))
+cat(sprintf("Network-total MAPE hold-out: %.1f%% (seasonal naive %.1f%%)\n", netrow$holdout_MAPE_chosen, netrow$holdout_MAPE_snaive))
+fwrite(comp[, lapply(.SD, function(x) if (is.numeric(x)) round(x, 2) else x)], file.path(OUT, "model_comparison.csv"))
+comp[, lapply(.SD, function(x) if (is.numeric(x)) round(x, 1) else x)]
+```
+
+```{r compare-chart, fig.width=15, fig.height=6.5}
+mods <- c("SeasonalNaive", "ETS", "SARIMAX", "Prophet", "ML", "Ensemble")
+hm_d <- val[series %in% BOTTOM]; hm_d[, model := factor(model, mods)]; hm_d[, chosen := CHOSEN[series] == model]
+pa <- ggplot(hm_d, aes(model, series, fill = MAPE)) + geom_tile(colour = "white") + geom_text(aes(label = paste0(sprintf("%.1f", MAPE), ifelse(chosen, "*", "")), fontface = ifelse(chosen, "bold", "plain")), size = 3) +
+  scale_fill_gradient(low = "#ffffcc", high = "#bd0026") + labs(title = "Validation MAPE % (folds 1-4), * = chosen model", x = NULL, y = NULL) + theme(axis.text.x = element_text(angle = 30, hjust = 1))
+sb <- melt(seg[, .(series, `Seasonal naive` = holdout_MAPE_snaive, `Chosen model` = holdout_MAPE_chosen)], id.vars = "series")
+pb <- ggplot(sb, aes(reorder(series, value), value, fill = variable)) + geom_col(position = "dodge") + coord_flip() + geom_hline(yintercept = 15, colour = "red", linetype = "dashed") +
+  scale_fill_manual(values = c("Seasonal naive" = "grey80", "Chosen model" = "#008080")) + labs(title = "Hold-out MAPE % (fold 5): chosen vs baseline (red = 15% target)", x = NULL, y = "MAPE %", fill = NULL) + theme(legend.position = "top")
+g <- arrangeGrob(pa, pb, ncol = 2, widths = c(1.15, 1)); save_chart(g, "model_comparison.png", 16, 6.5); grid::grid.draw(g)
+```
+
+```{r avp-chart, fig.width=15, fig.height=13}
+# actual vs predicted on the hold-out fold, 12 segments
+o5 <- ORIGINS[N_FOLDS]
+pick <- btc[fold == N_FOLDS & series %in% BOTTOM][CHOSEN[series] == model | model == "SeasonalNaive"]
+pick[, kind := ifelse(model == "SeasonalNaive", "Seasonal naive", "Chosen model")]
+hist_d <- rbindlist(lapply(BOTTOM, function(nm) data.table(series = nm, week = idx[(o5 - 25):o5], actual = series[[nm]][(o5 - 25):o5])))
+chosen_d <- merge(pick[kind == "Chosen model", .(series, model)] |> unique(), hold[, .(series, model, m = MAPE)], by = c("series", "model"))
+chosen_d[, lab := paste0(series, " [", model, ", MAPE ", sprintf("%.1f", m), "%]")]
+lab_map <- chosen_d[, .(series, lab)]
+pk <- merge(pick, lab_map, by = "series"); hist_d <- merge(hist_d, lab_map, by = "series")
+pav <- ggplot() + geom_line(data = hist_d, aes(week, actual), colour = "grey30") + geom_line(data = pk[kind == "Chosen model"], aes(week, actual), colour = "black", linewidth = 1) +
+  geom_ribbon(data = pk[kind == "Chosen model"], aes(week, ymin = lo80, ymax = hi80), fill = "#008080", alpha = .25) +
+  geom_line(data = pk[kind == "Chosen model"], aes(week, point, colour = "Chosen model"), linewidth = 1) + geom_line(data = pk[kind == "Seasonal naive"], aes(week, point, colour = "Seasonal naive"), linetype = "dashed") +
+  scale_colour_manual(values = c("Chosen model" = "#008080", "Seasonal naive" = "grey50")) + facet_wrap(~lab, scales = "free_y", ncol = 3) +
+  labs(title = "Hold-out backtest (last 13 weeks; trained only on earlier data): actual (black) vs predicted, 80% band", x = NULL, y = "visits / week", colour = NULL) + theme(legend.position = "top", strip.text = element_text(size = 8))
+save_chart(pav, "actual_vs_predicted.png", 15, 13); print(pav)
+
+# all five backtest folds for the network total
+pf <- btc[series == "NETWORK" & model == CHOSEN["NETWORK"]]
+paf <- ggplot() + geom_line(data = data.table(week = idx, v = series$NETWORK), aes(week, v)) + geom_ribbon(data = pf, aes(week, ymin = lo80, ymax = hi80, fill = factor(fold)), alpha = .25) +
+  geom_line(data = pf, aes(week, point, colour = factor(fold)), linewidth = 1.1) + labs(title = paste0("Rolling-origin backtest, network total (", CHOSEN["NETWORK"], "): 5 forecasts of 13 weeks, 80% bands"), x = NULL, y = "visits / week", colour = "fold", fill = "fold")
+save_chart(paf, "backtest_all_folds.png", 14, 5.5); print(paf)
+```
+
+## 6. Final 13-week forecast with 80% / 95% intervals
+Refit every model on **all** data, forecast the 13 weeks after the last observed week, build the ensemble, stretch the intervals with the calibration factors (now using all 5 folds), and keep the chosen model for each series.
+
+```{r final}
+K_FINAL <- calib_table(bt)
+res <- lapply(NAMES, function(nm) run_local(series[[nm]], idx, FUT_IDX)); names(res) <- NAMES
+mlf <- f_ml_all(lapply(series[NAMES], function(s) list(y = s, dates = idx)))
+fin <- rbindlist(lapply(NAMES, function(nm) {
+  d <- res[[nm]]; d$ML <- mlf[[nm]]
+  d$Ensemble <- pack(rowMeans(sapply(cands, function(m) d[[m]]$point)), rowMeans(sapply(cands, function(m) d[[m]]$lo80)), rowMeans(sapply(cands, function(m) d[[m]]$hi80)),
+                     rowMeans(sapply(cands, function(m) d[[m]]$lo95)), rowMeans(sapply(cands, function(m) d[[m]]$hi95)))
+  m <- CHOSEN[[nm]]; fc <- data.table(week_start = FUT_IDX, point = d[[m]]$point, lo80 = d[[m]]$lo80, hi80 = d[[m]]$hi80, lo95 = d[[m]]$lo95, hi95 = d[[m]]$hi95, actual = NA_real_)
+  fc <- apply_k(fc, K_FINAL["k80", m], K_FINAL["k95", m]); fc[, actual := NULL]; fc[, `:=`(series = nm, model = m)]; fc
+}))
+cat("Forecast window:", as.character(FUT_IDX[1]), "->", as.character(FUT_IDX[H] + 6), "\n")
+```
+
+## 7. (Stretch) Reconciliation: make the segments add up to the total
+Each series was forecast on its own, so segments will not sum to the hospital total, nor hospitals to the network. We project all forecasts onto the set of *coherent* forecasts with `y~ = S G y^`, where S is the summing matrix of the hierarchy. We compare three choices of G: **OLS**, **WLS** (structural weights) and **bottom-up**, pick on the validation folds, and check on the hold-out.
+
+```{r reconcile}
+S <- matrix(0, length(NAMES), length(BOTTOM), dimnames = list(NAMES, BOTTOM))
+for (i in seq_along(NAMES)) for (j in seq_along(BOTTOM)) {
+  nm <- NAMES[i]; b <- BOTTOM[j]
+  S[i, j] <- as.numeric(nm == "NETWORK" || nm == b || (grepl("ALL$", nm) && startsWith(b, paste0(trimws(strsplit(nm, "|", fixed = TRUE)[[1]][1]), " |"))))
+}
+W <- diag(1 / rowSums(S))
+G_METHODS <- list(OLS = solve(t(S) %*% S) %*% t(S), WLS = solve(t(S) %*% W %*% S) %*% t(S) %*% W,
+                  BottomUp = cbind(matrix(0, length(BOTTOM), length(NAMES) - length(BOTTOM)), diag(length(BOTTOM))))
+reconcile <- function(P, method) S %*% (G_METHODS[[method]] %*% P)          # P: (17 series x H)
+fold_arrays <- function(f) { sel <- function(col) t(sapply(NAMES, function(nm) btc[fold == f & series == nm & model == CHOSEN[[nm]]][order(h)][[col]])); list(P = sel("point"), A = sel("actual")) }
+rec_cmp <- rbindlist(lapply(1:N_FOLDS, function(f) { a <- fold_arrays(f); mp <- function(M) mean(abs(M - a$A) / a$A) * 100
+  data.table(fold = f, Independent = mp(a$P), OLS = mp(reconcile(a$P, "OLS")), WLS = mp(reconcile(a$P, "WLS")), BottomUp = mp(reconcile(a$P, "BottomUp"))) }))
+fwrite(rec_cmp, file.path(OUT, "reconciliation_test.csv"))
+cat("MAPE averaged over all 17 series, by fold (lower = better):\n"); print(round(rec_cmp, 2))
+RECON <- names(which.min(colMeans(rec_cmp[fold < N_FOLDS, .(OLS, WLS, BottomUp)])))      # choose the method on validation folds only
+cat(sprintf("Method chosen on folds 1-%d: %s. Hold-out MAPE independent %.2f%% -> reconciled %.2f%%\n", N_FOLDS - 1, RECON, rec_cmp[fold == N_FOLDS, Independent], rec_cmp[fold == N_FOLDS][[RECON]]))
+a5 <- fold_arrays(N_FOLDS); nb <- length(NAMES) - length(BOTTOM)
+cat(sprintf("Segments minus network BEFORE reconciliation (avg abs, visits/wk): %.1f\n", mean(abs(colSums(a5$P[(nb + 1):length(NAMES), ]) - a5$P[1, ]))))
+
+rec <- copy(fin); cols <- c("point", "lo80", "hi80", "lo95", "hi95")
+for (cc in cols) { M <- sapply(NAMES, function(nm) fin[series == nm][order(week_start)][[cc]]) |> t(); Rm <- pmax(reconcile(M, RECON), 0)
+  for (i in seq_along(NAMES)) rec[series == NAMES[i], (paste0("rec_", cc)) := Rm[i, ]] }
+rec[, `:=`(rec_lo80 = pmin(rec_lo80, rec_point), rec_lo95 = pmin(rec_lo95, rec_point), rec_hi80 = pmax(rec_hi80, rec_point), rec_hi95 = pmax(rec_hi95, rec_point))]
+chk <- rec[series %in% BOTTOM, .(s = sum(rec_point)), by = week_start][order(week_start)]$s - rec[series == "NETWORK"][order(week_start)]$rec_point
+cat("Coherence check (sum of segments - network), max abs:", max(abs(chk)), "\n")
+
+out <- copy(rec)
+out[, `:=`(hospital = ifelse(series == "NETWORK", "ALL", trimws(sub("\\|.*", "", series))), service = ifelse(series == "NETWORK", "ALL", trimws(sub(".*\\|", "", series))),
+           level = ifelse(series == "NETWORK", "network", ifelse(grepl("ALL$", series), "hospital", "segment")))]
+out[, `:=`(week_end = week_start + 6, horizon_week = seq_len(.N)), by = series]
+fcsv <- out[, .(level, hospital, service, horizon_week, week_start, week_end, model, forecast = rec_point, lo80 = rec_lo80, hi80 = rec_hi80, lo95 = rec_lo95, hi95 = rec_hi95, unreconciled_forecast = point)]
+fwrite(fcsv[, lapply(.SD, function(x) if (is.numeric(x)) round(x, 1) else x)], file.path(OUT, "forecasts_13_weeks.csv")); head(fcsv)
+```
+
+```{r fc-chart, fig.width=15, fig.height=19}
+hist52 <- rbindlist(lapply(NAMES, function(nm) data.table(series = nm, week = idx[(n - 51):n], actual = series[[nm]][(n - 51):n])))
+out[, lab := paste0(series, "  [", CHOSEN[series], "]")]; hist52[, lab := paste0(series, "  [", CHOSEN[series], "]")]
+lv <- unique(out$lab); out[, lab := factor(lab, lv)]; hist52[, lab := factor(lab, lv)]
+pfi <- ggplot() + geom_line(data = hist52, aes(week, actual)) + geom_ribbon(data = out, aes(week_start, ymin = rec_lo95, ymax = rec_hi95), fill = "#008080", alpha = .15) +
+  geom_ribbon(data = out, aes(week_start, ymin = rec_lo80, ymax = rec_hi80), fill = "#008080", alpha = .3) + geom_line(data = out, aes(week_start, rec_point), colour = "#008080", linewidth = 1) +
+  facet_wrap(~lab, scales = "free_y", ncol = 3) + labs(title = paste0("13-week forecasts with 80% / 95% prediction intervals (", FUT_IDX[1], " to ", FUT_IDX[H] + 6, ")"), x = NULL, y = "visits / week") + theme(strip.text = element_text(size = 8))
+save_chart(pfi, "forecast_intervals.png", 15, 19); print(pfi)
+```
+
+## 8. Planning table: beds, staff and follow-up calls
+The forecast is turned into resources with **transparent, editable assumptions**. *These norms are placeholders - replace them with your network's real standards.* We plan to the **upper 80% bound** (a 1-in-10 chance that demand is higher) and show the 95% bound as a stress case.
+
+* **Beds** = admissions per week x average length of stay (from discharge dates) / 7 / target occupancy
+* **OPD doctors** = OPD visits / (patients per doctor-day x clinic days)
+* **Lab technicians** = lab visits x tests per lab visit / tests per technician-week
+* **Follow-up calls** = visits x follow-up rate (observed in the last 52 weeks); agents = calls / calls per agent-week
+
+```{r planning}
+ASSUME <- list(occupancy_target = 0.85, opd_patients_per_doctor_day = 30, clinic_days_per_week = 6, tests_per_tech_week = 250, calls_per_agent_day = 50)
+los <- fread(file.path(PROC, "los_by_hospital.csv")); LOS <- setNames(los$mean_los, los$hospital)
+last52 <- wk[week > idx[n] - 7 * 52]; last13 <- wk[week > idx[n] - 7 * 13]
+fu <- last52[, .(r = sum(followups) / sum(visits)), by = .(hospital, service)]; FU <- function(h, s) fu[hospital == h & service == s, r]
+tl <- last52[service == "Lab", .(r = sum(tests) / sum(visits)), by = hospital]; TPL <- setNames(tl$r, tl$hospital)
+rpv <- last13[, .(r = sum(revenue) / sum(visits)), by = .(hospital, service)]; RPV <- function(h, s) rpv[hospital == h & service == s, r]
+
+resources <- function(h, opd, lab, adm) {
+  beds <- adm * LOS[[h]] / 7 / ASSUME$occupancy_target; doc <- opd / (ASSUME$opd_patients_per_doctor_day * ASSUME$clinic_days_per_week)
+  techs <- lab * TPL[[h]] / ASSUME$tests_per_tech_week; calls <- opd * FU(h, "OPD") + lab * FU(h, "Lab") + adm * FU(h, "Admission")
+  list(beds = beds, doc = doc, techs = techs, calls = calls, agents = calls / (ASSUME$calls_per_agent_day * ASSUME$clinic_days_per_week))
+}
+cur <- sapply(hospitals, function(h) resources(h, last13[hospital == h & service == "OPD", mean(visits)], last13[hospital == h & service == "Lab", mean(visits)],
+                                                last13[hospital == h & service == "Admission", mean(visits)] )$beds)
+# note: mean over the 13 weeks of each service (sum by week first would give the same mean)
+plan <- rbindlist(lapply(hospitals, function(h) {
+  g <- lapply(services, function(s) out[series == paste0(h, " | ", s)][order(week_start)]); names(g) <- services
+  rbindlist(lapply(1:H, function(k) { a <- resources(h, g$OPD$rec_point[k], g$Lab$rec_point[k], g$Admission$rec_point[k]); b <- resources(h, g$OPD$rec_hi80[k], g$Lab$rec_hi80[k], g$Admission$rec_hi80[k])
+    c95 <- resources(h, g$OPD$rec_hi95[k], g$Lab$rec_hi95[k], g$Admission$rec_hi95[k])
+    data.table(hospital = h, week_start = FUT_IDX[k], opd_visits = g$OPD$rec_point[k], lab_visits = g$Lab$rec_point[k], admissions = g$Admission$rec_point[k],
+               beds_expected = a$beds, beds_plan_to_P80 = b$beds, beds_stress_P95 = c95$beds, opd_doctors_expected = a$doc, opd_doctors_plan_to_P80 = b$doc, lab_techs_plan_to_P80 = b$techs,
+               followup_calls_expected = a$calls, followup_calls_plan_to_P80 = b$calls, call_agents_plan_to_P80 = b$agents) }))
+}))
+plan[, beds_vs_last13wk_pct := (beds_expected / cur[hospital] - 1) * 100]
+fwrite(plan[, lapply(.SD, function(x) if (is.numeric(x)) round(x, 1) else x)], file.path(OUT, "planning_table.csv"))
+psum <- plan[, .(peak_week = week_start[which.max(beds_plan_to_P80)], beds_avg = mean(beds_expected), beds_peak_P80 = max(beds_plan_to_P80), beds_peak_P95 = max(beds_stress_P95),
+                 doctors_peak = max(opd_doctors_plan_to_P80), lab_techs_peak = max(lab_techs_plan_to_P80), calls_per_week_avg = mean(followup_calls_expected), call_agents_peak = max(call_agents_plan_to_P80)), by = hospital]
+psum[, beds_last13wk := cur[hospital]]; psum <- psum[, lapply(.SD, function(x) if (is.numeric(x)) round(x, 1) else x)]
+fwrite(psum, file.path(OUT, "planning_summary.csv")); str(ASSUME); psum
+```
+
+## 9. (Stretch) Scenario test: price change and promotion
+The data has **no price or promotion history**, so how demand reacts to price cannot be estimated from it. The scenarios therefore use **assumed price elasticities** (volume change % = elasticity x price change %), shown with a low / mid / high range. Edit `SCENARIOS` to test your own ideas.
+
+```{r scenario, fig.width=14, fig.height=5}
+SCENARIOS <- list(
+  "A: OPD price +8% (all 13 weeks)"                = list(service = "OPD", price = +0.08, weeks = 1:13, elast = c(low = -0.2, mid = -0.4, high = -0.7)),
+  "B: Lab health-check promo, price -15% (wk 2-9)" = list(service = "Lab", price = -0.15, weeks = 2:9,  elast = c(low = -0.4, mid = -0.8, high = -1.2)))
+srows <- list(); curves <- list()
+for (sn in names(SCENARIOS)) { sc <- SCENARIOS[[sn]]
+  for (lbl in names(sc$elast)) { e <- sc$elast[[lbl]]; tb <- tv <- rb <- rv <- 0; path <- numeric(H)
+    for (h in hospitals) { base <- out[series == paste0(h, " | ", sc$service)][order(week_start)]$rec_point; rp <- RPV(h, sc$service); on <- (1:H) %in% sc$weeks
+      sv <- base * ifelse(on, 1 + e * sc$price, 1); pf <- ifelse(on, 1 + sc$price, 1)
+      tb <- tb + sum(base); tv <- tv + sum(sv); rb <- rb + sum(base * rp); rv <- rv + sum(sv * rp * pf); path <- path + sv }
+    srows[[length(srows) + 1]] <- data.table(scenario = sn, elasticity_case = sprintf("%s (%s)", lbl, e), baseline_visits = tb, scenario_visits = tv, visits_change_pct = (tv / tb - 1) * 100,
+                                             baseline_revenue = rb, scenario_revenue = rv, revenue_change_pct = (rv / rb - 1) * 100)
+    curves[[paste(sn, lbl)]] <- path } }
+scen <- rbindlist(srows); fwrite(scen[, lapply(.SD, function(x) if (is.numeric(x)) round(x, 1) else x)], file.path(OUT, "scenario_analysis.csv"))
+cd <- rbindlist(lapply(names(SCENARIOS), function(sn) { sc <- SCENARIOS[[sn]]; base <- Reduce(`+`, lapply(hospitals, function(h) out[series == paste0(h, " | ", sc$service)][order(week_start)]$rec_point))
+  data.table(scenario = sn, week = FUT_IDX, base = base, low = curves[[paste(sn, "low")]], mid = curves[[paste(sn, "mid")]], high = curves[[paste(sn, "high")]]) }))
+psc <- ggplot(cd, aes(week)) + geom_ribbon(aes(ymin = pmin(low, high), ymax = pmax(low, high)), fill = "firebrick", alpha = .2) + geom_line(aes(y = base, colour = "Baseline forecast"), linewidth = 1) +
+  geom_line(aes(y = mid, colour = "Scenario (mid elasticity)"), linewidth = 1) + scale_colour_manual(values = c("Baseline forecast" = "black", "Scenario (mid elasticity)" = "firebrick")) +
+  facet_wrap(~scenario, scales = "free_y") + labs(title = "Scenario impact on weekly network visits (band = low-high elasticity)", x = NULL, y = "visits / week", colour = NULL) + theme(legend.position = "top")
+save_chart(psc, "scenario_impact.png", 14, 5); print(psc); scen[, lapply(.SD, function(x) if (is.numeric(x)) round(x, 1) else x)]
+```
+
+## 10. Where is the forecast least reliable, and why?
+We look at error by **segment size**, by **forecast horizon**, by **season (fold)** and at **interval coverage**.
+
+```{r reliability, fig.width=18, fig.height=5}
+segb <- btc[series %in% BOTTOM][CHOSEN[series] == model]
+by_h <- segb[, .(MAPE = mean(abs(point - actual) / actual) * 100), by = h][order(h)]
+by_fold <- merge(met[series %in% BOTTOM], comp[, .(series, chosen_model)], by = "series")[model == chosen_model, .(MAPE = mean(MAPE), bias = mean(bias)), by = fold][order(fold)]
+cov_h <- segb[fold == N_FOLDS, .(c80 = mean(actual >= lo80 & actual <= hi80) * 100, c95 = mean(actual >= lo95 & actual <= hi95) * 100)]
+worst <- seg[order(-holdout_MAPE_chosen), .(series, chosen_model, avg_weekly_visits, holdout_MAPE_chosen, holdout_bias_chosen)]
+r1 <- ggplot(by_h, aes(h, MAPE)) + geom_line(colour = "#008080") + geom_point(colour = "#008080") + labs(title = "MAPE by forecast horizon", x = "weeks ahead", y = "MAPE %")
+r2 <- ggplot(seg, aes(avg_weekly_visits, holdout_MAPE_chosen)) + geom_point(colour = "firebrick", size = 2) + geom_text(aes(label = sub(" \\| ", "\n", series)), size = 2.2, vjust = -.4) +
+  geom_hline(yintercept = 15, linetype = "dashed", colour = "grey50") + scale_x_log10() + labs(title = "Hold-out MAPE vs segment size", x = "avg weekly visits (log)", y = "MAPE %")
+r3 <- ggplot(by_fold, aes(factor(fold), MAPE)) + geom_col(fill = "#008080") + labs(title = "MAPE by fold (fold 5 = Sep-Nov surge)", x = "fold", y = "MAPE %")
+r4 <- ggplot(data.table(band = c("80% band", "95% band"), cov = c(cov_h$c80, cov_h$c95), target = c(80, 95)), aes(band, cov)) + geom_col(fill = "#008080") + geom_point(aes(y = target), shape = 95, size = 14) + ylim(0, 105) + labs(title = "Hold-out interval coverage % (dash = target)", x = NULL, y = "%")
+rg <- arrangeGrob(r1, r2, r3, r4, ncol = 4); save_chart(rg, "reliability_analysis.png", 20, 5); grid::grid.draw(rg)
+cat("Worst segments on hold-out:\n"); print(worst[1:5][, lapply(.SD, function(x) if (is.numeric(x)) round(x, 1) else x)])
+cat("\nMAPE by horizon week:", paste(by_h$h, round(by_h$MAPE, 1), sep = "=", collapse = " "), "\nMAPE / bias by fold:\n"); print(round(by_fold, 1))
+cat(sprintf("Hold-out coverage: 80%% band = %.0f%% | 95%% band = %.0f%%\n", cov_h$c80, cov_h$c95))
+```
+
+### Reading the results (talking points for the memo)
+1. **Small segments are noisier**: a segment with ~45 admissions/week has Poisson noise of about +/-15% by chance alone, so no model can get its MAPE near zero.
+2. **Error grows with the horizon**, so weeks 10-13 deserve wider safety margins than weeks 1-4.
+3. **The surge months are the hardest** (fold 5): the peak size depends on that year's outbreak, which history alone cannot predict.
+4. **Only 3-4 occurrences of each festival** exist, so holiday effects are rough; and Holi 2027 is outside the horizon.
+5. **Intervals** come from past errors; a new type of shock (new wing, strike, policy change) would not be inside them.
+6. The Dec-Feb quarter is the **trough** of the dengue cycle, so this forecast is lower-risk than the one needed for Jul-Oct 2027. **Re-run this notebook in June 2027.**
+
+## 11. Save results (the memo reads this file)
+```{r save-results}
+results <- list(
+  last_data_week = as.character(idx[n]), forecast_start = as.character(FUT_IDX[1]), forecast_end = as.character(FUT_IDX[H] + 6), n_series = length(NAMES),
+  beat_pct_holdout = beat_pct_hold, beat_pct_validation = beat_pct_val, overall_mape_holdout = overall_hold, overall_mape_validation = overall_val,
+  network_mape_holdout = netrow$holdout_MAPE_chosen, network_mape_snaive = netrow$holdout_MAPE_snaive, network_bias_holdout = netrow$holdout_bias_chosen,
+  cov80 = cov_h$c80, cov95 = cov_h$c95, mape_by_h = setNames(as.list(round(by_h$MAPE, 2)), by_h$h), mape_by_fold = setNames(as.list(round(by_fold$MAPE, 2)), by_fold$fold),
+  recon_method = RECON, recon_before = rec_cmp[fold == N_FOLDS, Independent], recon_after = rec_cmp[fold == N_FOLDS][[RECON]], assume = ASSUME,
+  chosen_counts = as.list(table(seg$chosen_model)),
+  holiday_network = setNames(as.list(round(hol_eff[segment == "NETWORK", avg_effect_pct], 1)), hol_eff[segment == "NETWORK", holiday]),
+  peak_iso_week = PEAK_WK, trough_iso_week = TROUGH_WK)
+write_json(results, file.path(OUT, "results_summary.json"), auto_unbox = TRUE, pretty = TRUE, digits = 6)
+str(results[c("beat_pct_holdout", "overall_mape_holdout", "network_mape_holdout", "cov80", "cov95", "recon_method")])
+```

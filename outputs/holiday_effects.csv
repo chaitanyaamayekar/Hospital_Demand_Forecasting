@@ -1,0 +1,40 @@
+segment,holiday,avg_effect_pct,weeks
+NETWORK,Diwali,-11.9626772807293,6
+NETWORK,Ganeshotsav,-5.50652744969973,9
+NETWORK,Holi,-9.74636066031107,4
+Hadapsar | OPD,Diwali,-10.145285636245,6
+Hadapsar | OPD,Ganeshotsav,-3.92923486285426,9
+Hadapsar | OPD,Holi,-8.75407923994131,4
+Hadapsar | Lab,Diwali,-14.0076059214633,6
+Hadapsar | Lab,Ganeshotsav,2.08486791749136,9
+Hadapsar | Lab,Holi,-8.1215382589368,4
+Hadapsar | Admission,Diwali,1.86152579268649,6
+Hadapsar | Admission,Ganeshotsav,6.33448587783518,9
+Hadapsar | Admission,Holi,1.14554114752527,4
+Kothrud | OPD,Diwali,-10.0635781095334,6
+Kothrud | OPD,Ganeshotsav,-6.12239333146743,9
+Kothrud | OPD,Holi,-2.80075899556036,4
+Kothrud | Lab,Diwali,-9.85827644316846,6
+Kothrud | Lab,Ganeshotsav,-2.04880023683856,9
+Kothrud | Lab,Holi,-9.92191834728811,4
+Kothrud | Admission,Diwali,-4.62121229121079,6
+Kothrud | Admission,Ganeshotsav,-3.82913549438071,9
+Kothrud | Admission,Holi,-8.37639582210562,4
+Pimpri | OPD,Diwali,-16.9197902867687,6
+Pimpri | OPD,Ganeshotsav,-4.68187733144209,9
+Pimpri | OPD,Holi,-7.33686796750236,4
+Pimpri | Lab,Diwali,-14.2827136008685,6
+Pimpri | Lab,Ganeshotsav,-1.97624499783058,9
+Pimpri | Lab,Holi,-7.03636869140478,4
+Pimpri | Admission,Diwali,-6.06958511989945,6
+Pimpri | Admission,Ganeshotsav,-4.79903314439663,9
+Pimpri | Admission,Holi,-0.181277685251496,4
+Pune Central | OPD,Diwali,-14.1945879538581,6
+Pune Central | OPD,Ganeshotsav,2.26255844877454,9
+Pune Central | OPD,Holi,-9.13011224661172,4
+Pune Central | Lab,Diwali,-14.6918660560334,6
+Pune Central | Lab,Ganeshotsav,0.455058634795482,9
+Pune Central | Lab,Holi,-12.5922793616539,4
+Pune Central | Admission,Diwali,-13.5910883068986,6
+Pune Central | Admission,Ganeshotsav,-4.06208259741289,9
+Pune Central | Admission,Holi,-0.0161326864056136,4

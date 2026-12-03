@@ -1,0 +1,6 @@
+# One-command run from the project root:   Rscript run_all.R     (cleaning -> notebook -> memo, ~3 minutes)
+stopifnot(file.exists("data/raw/hospital_raw.csv"))
+source("R/01_clean_data.R")
+rmarkdown::render("notebooks/hospital_demand_forecasting.Rmd", quiet = TRUE)
+source("R/make_memo.R")
+cat("\nAll done. See outputs/, charts/, reports/ and notebooks/hospital_demand_forecasting.html\n")

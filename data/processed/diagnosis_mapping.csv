@@ -1,0 +1,92 @@
+diagnosis_clean,group
+hypertension,Chronic
+dm f/u,Chronic
+arthritis,Chronic
+dm2,Chronic
+anaemia,Chronic
+htn,Chronic
+diabetes,Chronic
+chronic back pain,Chronic
+thyroid,Chronic
+diabetes htn,Chronic
+t2dm,Chronic
+htn follow up,Chronic
+ckd,Chronic
+chikungunya susp,Dengue/Febrile
+fever,Dengue/Febrile
+febrile illness,Dengue/Febrile
+dengue,Dengue/Febrile
+fvr,Dengue/Febrile
+viral fever,Dengue/Febrile
+viral fvr,Dengue/Febrile
+fever w/ body ache,Dengue/Febrile
+fever x 3 days,Dengue/Febrile
+dengue fever,Dengue/Febrile
+dengu,Dengue/Febrile
+dengue ns1 ve,Dengue/Febrile
+malaria,Dengue/Febrile
+typhoid,Dengue/Febrile
+gastroentritis,Gastro
+vomiting,Gastro
+food poisoning,Gastro
+abdominal pain,Gastro
+gastroenteritis,Gastro
+diarrhoea,Gastro
+gastro,Gastro
+lm vomiting,Gastro
+loose motions,Gastro
+acute gastritis,Gastro
+hepatitis a susp,Gastro
+diarrhea,Gastro
+fall injury,Injury/Trauma
+road traffic accident,Injury/Trauma
+minor wound,Injury/Trauma
+rta,Injury/Trauma
+wound dressing,Injury/Trauma
+sprain,Injury/Trauma
+laceration,Injury/Trauma
+dog bite,Injury/Trauma
+head injury,Injury/Trauma
+burn,Injury/Trauma
+fracture,Injury/Trauma
+antenatal checkup,Maternal
+anc,Maternal
+pregnancy,Maternal
+labour pain,Maternal
+lscs,Maternal
+pnc f/u,Maternal
+normal delivery,Maternal
+delivery,Maternal
+post natal,Maternal
+anc visit,Maternal
+skin rash,Other
+health checkup,Other
+eye infection,Other
+dental pain,Other
+ear pain,Other
+migraine,Other
+general checkup,Other
+uti,Other
+allergy,Other
+weakness,Other
+headache,Other
+asthma,Respiratory
+bronchitis,Respiratory
+sore throat,Respiratory
+asthma attack,Respiratory
+cough/cold,Respiratory
+copd exacerbation,Respiratory
+resp infection,Respiratory
+cough and cold,Respiratory
+urti,Respiratory
+chest infection,Respiratory
+breathlessness,Respiratory
+pneumonia,Respiratory
+resp infn,Respiratory
+xyz,Unknown
+see notes,Unknown
+"",Unknown
+radius,Unknown
+pt c/o pain,Unknown
+unknown,Unknown
+ntg,Unknown

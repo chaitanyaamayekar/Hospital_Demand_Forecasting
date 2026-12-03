@@ -1,0 +1,18 @@
+series,level,chosen_model,val_MAPE_chosen,val_MAPE_snaive,holdout_MAPE_chosen,holdout_MAPE_snaive,holdout_bias_chosen,holdout_cov80,holdout_cov95,avg_weekly_visits,beats_baseline_holdout,beats_baseline_validation
+NETWORK,network,ML,4.02,7.6,10.61,16.65,-10.61,69.23,100,2676.08,TRUE,TRUE
+Hadapsar | ALL,hospital,SARIMAX,4.9,8.22,8.65,17.69,-8.65,38.46,69.23,721.28,TRUE,TRUE
+Kothrud | ALL,hospital,Prophet,5.4,14.24,5.25,15.46,-1.78,69.23,92.31,510.86,TRUE,TRUE
+Pimpri | ALL,hospital,ML,5.43,7.98,10.52,17.45,-10.52,69.23,92.31,569.09,TRUE,TRUE
+Pune Central | ALL,hospital,ML,6.01,8.56,9.62,16.54,-9.62,69.23,100,874.85,TRUE,TRUE
+Hadapsar | OPD,segment,SARIMAX,5.62,9.38,8.44,15.94,-8.39,61.54,92.31,458.3,TRUE,TRUE
+Hadapsar | Lab,segment,SARIMAX,8.96,11.49,13.06,21.58,-13.06,46.15,92.31,187.48,TRUE,TRUE
+Hadapsar | Admission,segment,Prophet,10.32,13.36,13.14,19.48,-13.14,53.85,84.62,75.51,TRUE,TRUE
+Kothrud | OPD,segment,Prophet,6.09,15.09,6.31,15.55,-1.82,69.23,92.31,338.34,TRUE,TRUE
+Kothrud | Lab,segment,Prophet,8.7,15.89,8.58,18.47,-2.56,69.23,92.31,127.12,TRUE,TRUE
+Kothrud | Admission,segment,SARIMAX,12.97,17.01,6.37,14.46,-4.66,100,100,45.4,TRUE,TRUE
+Pimpri | OPD,segment,ML,6.4,9.08,7.61,17.37,-7.2,84.62,100,366.32,TRUE,TRUE
+Pimpri | Lab,segment,Ensemble,7.29,10.22,13.68,19.53,-13.43,23.08,69.23,144.82,TRUE,TRUE
+Pimpri | Admission,segment,Prophet,13.22,18.81,9.76,19.15,-6.62,92.31,100,57.95,TRUE,TRUE
+Pune Central | OPD,segment,SARIMAX,6.79,9.98,6.13,15.35,-5.35,84.62,92.31,560,TRUE,TRUE
+Pune Central | Lab,segment,ML,8.12,11.39,13.18,19.77,-12.4,46.15,84.62,223.36,TRUE,TRUE
+Pune Central | Admission,segment,SARIMAX,10.54,12.6,13.13,18.5,-10.07,61.54,76.92,91.48,TRUE,TRUE

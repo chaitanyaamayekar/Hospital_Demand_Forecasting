@@ -1,0 +1,16 @@
+Raw rows: 548,852
+Exact duplicate rows removed: 3,273
+Duplicate record_id removed: 0
+Rows with impossible visit_date (1900 / 2099 / unparseable) dropped: 423
+Ages converted from date-of-birth: 136,654
+Impossible ages (<0 or >110, e.g. 999) set to missing: 840
+Unique free-text diagnoses: 96 raw -> 91 normalised -> 8 groups
+Diagnosis group counts: Chronic=126772, Dengue/Febrile=109285, Gastro=54028, Injury/Trauma=36744, Maternal=40167, Other=63679, Respiratory=81643, Unknown=32838
+Zero/negative bills (refunds / entry errors) set to missing: 1,092
+Extreme bills winsorised at per-service P99.9: 544
+Discharge before admission or LOS>60d set to missing: 48
+Admissions with missing discharge date: 3,328 (6.0%) -> hospital mean LOS used in planning
+Clean rows saved: 545,156
+Complete weeks used: 2023-01-02 -> 2026-11-23 (partial first/last weeks dropped)
+Missing hospital-service-weeks (gaps) found: 6
+Weekly outliers replaced by rolling median: 1
